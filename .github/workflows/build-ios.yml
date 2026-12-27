@@ -30,7 +30,7 @@ jobs:
         with:
           repository: ${{ env.PRIVATE_REPO }}
           ref: ${{ inputs.ref }}
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ssh-key: ${{ secrets.SSH_DEPLOY_KEY }}
           persist-credentials: false
 
       - name: Meta
