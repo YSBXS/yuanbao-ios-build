@@ -24,6 +24,8 @@ jobs:
   ios:
     runs-on: macos-26-intel
     timeout-minutes: 90
+    env:
+      MAIL_USERNAME_CFG: ${{ secrets.MAIL_USERNAME }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -139,7 +141,7 @@ jobs:
           echo "发布完成：$url"
 
       - name: Mail
-        if: always()
+        if: always() && env.MAIL_USERNAME_CFG != ''
         continue-on-error: true
         uses: dawidd6/action-send-mail@v3
         with:
