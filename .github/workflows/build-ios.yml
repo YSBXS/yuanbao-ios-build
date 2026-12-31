@@ -1,0 +1,165 @@
+name: iOS 未签名构建
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '分支或提交'
+        required: true
+        default: 'main'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-unsigned
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: '1'
+  BUNDLED_MODULES: bundled-modules/hongguo
+  PRIVATE_REPO: YSBXS/yuanbao
+
+jobs:
+  ios:
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    env:
+      TMDB_API_KEY_1: ${{ secrets.TMDB_API_KEY_1 }}
+      TMDB_API_KEY_2: ${{ secrets.TMDB_API_KEY_2 }}
+      MAIL_USERNAME_CFG: ${{ secrets.MAIL_USERNAME }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SSH_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Meta
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version:[[:space:]]*//p' pubspec.yaml | head -n1)
+          if [ -z "$version" ]; then
+            echo "::error::pubspec.yaml 缺少 version。" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: pub-${{ runner.os }}-${{ hashFiles('pubspec.lock') }}
+          restore-keys: pub-${{ runner.os }}-
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cocoapods
+            ios/Pods
+          key: pods-${{ runner.os }}-${{ hashFiles('ios/Podfile', 'pubspec.lock') }}
+          restore-keys: pods-${{ runner.os }}-
+
+      - name: Toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode-select -p
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          if ! command -v pod >/dev/null 2>&1; then
+            brew install cocoapods
+          fi
+          pod --version
+          if ! command -v go >/dev/null 2>&1; then
+            brew install go
+          fi
+          go version
+          flutter --version
+          flutter precache --ios
+
+      - name: Build
+        run: python scripts/build_ios.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned-${{ steps.meta.outputs.version }}
+          path: dist/ios/*.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PUBLIC_SHA: ${{ github.sha }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(dist/ios/*.ipa)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "::error::没有可发布的 IPA 安装包。" >&2
+            exit 1
+          fi
+          tag="app-ios-unsigned"
+          title="iOS 未签名包 ${VERSION}"
+          {
+            echo "版本：${VERSION}"
+            echo ""
+            echo "- 提交：\`${SHORT_SHA}\`"
+            echo "- 时间：$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M')（UTC+8）"
+            echo ""
+            echo "未签名 IPA，需自行签名安装。"
+          } > release-notes-ios.md
+          ls -l "${assets[@]}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release view "$tag" --json assets --jq '.assets[].name' | while IFS= read -r asset; do
+              [ -n "$asset" ] || continue
+              gh release delete-asset "$tag" "$asset" --yes
+            done
+            gh release edit "$tag" --title "$title" --notes-file release-notes-ios.md --prerelease
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            gh release create "$tag" "${assets[@]}" --target "$PUBLIC_SHA" --title "$title" --notes-file release-notes-ios.md --prerelease
+          fi
+          url=$(gh release view "$tag" --json url -q .url)
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "发布完成：$url"
+
+      - name: Mail
+        if: always() && env.MAIL_USERNAME_CFG != ''
+        continue-on-error: true
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.MAIL_SERVER || 'smtp.qq.com' }}
+          server_port: ${{ secrets.MAIL_PORT || '465' }}
+          secure: ${{ secrets.MAIL_SECURE || 'true' }}
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          from: ${{ secrets.MAIL_FROM || secrets.MAIL_USERNAME }}
+          to: ${{ secrets.MAIL_TO }}
+          subject: '构建 ${{ job.status }}｜v${{ steps.meta.outputs.version }}'
+          body: |
+            结果：${{ job.status }}
+            版本：${{ steps.meta.outputs.version }}
+            分支：${{ inputs.ref }}
+            提交：${{ steps.meta.outputs.short_sha }}
+            发布页：${{ steps.release.outputs.url || '（未发布）' }}
+            运行记录：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
